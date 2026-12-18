@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Foto-Filter</title>
+<style>
+:root{
+  --bg:#e8ecef; --panel:#ffffff; --ink:#14212b; --muted:#5b6b78; --line:#cfd8df;
+  --accent:#2f4bff; --accent-ink:#ffffff;
+  color-scheme:light dark;
+}
+@media (prefers-color-scheme:dark){
+  :root{--bg:#10161b; --panel:#19212a; --ink:#e8eef2; --muted:#92a2ae; --line:#2c3844; --accent:#6b82ff; --accent-ink:#0b1020}
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font-family:"Avenir Next","Segoe UI",system-ui,sans-serif;line-height:1.45;min-height:100vh}
+main{max-width:920px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:1.6rem;margin:0 0 4px;letter-spacing:-.01em}
+.sub{color:var(--muted);margin:0 0 20px}
+.drop{display:block;border:2px dashed var(--line);border-radius:14px;background:var(--panel);padding:56px 20px;text-align:center;cursor:pointer;transition:border-color .15s,background .15s}
+.drop:hover,.drop.over,.drop:focus-within{border-color:var(--accent)}
+.drop strong{display:block;font-size:1.1rem;margin-bottom:4px}
+.drop span{color:var(--muted)}
+input[type=file]{position:absolute;opacity:0;width:1px;height:1px}
+#editor[hidden]{display:none}
+.stage{background:var(--panel);border-radius:14px;padding:12px;display:flex;justify-content:center;border:1px solid var(--line)}
+canvas#view{max-width:100%;max-height:62vh;width:auto;height:auto;border-radius:6px;touch-action:none}
+.strip{display:flex;gap:10px;overflow-x:auto;padding:14px 2px 8px;scroll-snap-type:x proximity}
+.f{flex:0 0 auto;width:84px;background:none;border:2px solid transparent;border-radius:10px;padding:4px;cursor:pointer;color:var(--ink);font:inherit;font-size:.78rem;text-align:center;scroll-snap-align:start}
+.f canvas{display:block;width:100%;height:auto;border-radius:6px;margin-bottom:4px}
+.f[aria-pressed=true]{border-color:var(--accent);background:var(--panel)}
+.f:focus-visible,button:focus-visible,input[type=range]:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:10px}
+.slider{flex:1 1 220px;display:flex;align-items:center;gap:10px}
+.slider input{flex:1;accent-color:var(--accent)}
+.slider output{min-width:3.2em;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+button.b{font:inherit;border-radius:10px;padding:10px 16px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
+button.b.primary{background:var(--accent);color:var(--accent-ink);border-color:var(--accent);font-weight:600}
+.hint{color:var(--muted);font-size:.85rem;margin-top:12px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px;margin-top:12px}
+.panel[hidden]{display:none}
+.chips{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.chips .b{padding:6px 12px;font-size:.88rem}
+.agrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:10px 24px}
+.adj{display:grid;grid-template-columns:84px 1fr 3em;align-items:center;gap:10px;font-size:.92rem}
+.adj input{accent-color:var(--accent);width:100%}
+.adj output{text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+  <h1>Foto-Filter</h1>
+  <p class="sub">Foto auswählen, Filter antippen, speichern. Alles läuft im Browser, nichts wird hochgeladen.</p>
+
+  <label class="drop" id="drop">
+    <input type="file" id="file" accept="image/*">
+    <strong>Foto auswählen</strong>
+    <span>oder hierher ziehen</span>
+  </label>
+
+  <section id="editor" hidden>
+    <div class="stage"><canvas id="view"></canvas></div>
+    <div class="strip" id="strip" role="group" aria-label="Filter"></div>
+    <div class="row">
+      <label class="slider">Stärke
+        <input type="range" id="amount" min="0" max="100" value="100">
+        <output id="amountOut">100 %</output>
+      </label>
+    </div>
+    <div class="row">
+      <button class="b" id="auto">Auto-Optimieren</button>
+      <button class="b" id="adjToggle" aria-expanded="false" aria-controls="panel">Kamera-Einstellungen</button>
+      <button class="b" id="compare">Original halten</button>
+      <button class="b" id="newPhoto">Anderes Foto</button>
+      <button class="b primary" id="save">Foto speichern</button>
+    </div>
+    <div class="panel" id="panel" hidden>
+      <div class="chips" id="chips" role="group" aria-label="Looks"></div>
+      <div class="agrid" id="agrid"></div>
+      <div class="row"><button class="b" id="adjReset">Einstellungen zurücksetzen</button></div>
+    </div>
+    <p class="hint">Tipp: „Original halten“ gedrückt halten, um vorher und nachher zu vergleichen.</p>
+  </section>
+</main>
+
+<script>
+(function(){
+  const MAX = 1600;
+  const clamp = v => v < 0 ? 0 : v > 255 ? 255 : v;
+
+  // Jeder Filter verändert einen Pixel (r,g,b) oder – bei "pre" – das ganze Bild vorab.
+  const FILTERS = [
+    {n:'Original', px:(r,g,b)=>[r,g,b]},
+    {n:'Schwarzweiß', px:(r,g,b)=>{const l=.299*r+.587*g+.114*b;return [l,l,l];}},
+    {n:'Sepia', px:(r,g,b)=>[r*.393+g*.769+b*.189, r*.349+g*.686+b*.168, r*.272+g*.534+b*.131]},
+    {n:'Warm', px:(r,g,b)=>[r*1.1+10, g*1.02, b*.86]},
+    {n:'Kalt', px:(r,g,b)=>[r*.86, g*1.0, b*1.12+12]},
+    {n:'Vintage', px:(r,g,b)=>[
+      (r*.393+g*.769+b*.189)*.6+r*.4*.85+22,
+      (r*.349+g*.686+b*.168)*.6+g*.4*.85+18,
+      (r*.272+g*.534+b*.131)*.6+b*.4*.85+30]},
+    {n:'Kontrast', px:(r,g,b)=>{const l=.299*r+.587*g+.114*b;
+      const f=v=>(v-128)*1.45+128; const s=1.2;
+      return [f(l+(r-l)*s), f(l+(g-l)*s), f(l+(b-l)*s)];}},
+    {n:'Verblasst', px:(r,g,b)=>[r*.78+48, g*.78+46, b*.78+52]},
+    {n:'Duoton', px:(r,g,b)=>{const t=(.299*r+.587*g+.114*b)/255;
+      return [22+(255-22)*t, 30+(205-30)*t, 96+(130-96)*t];}},
+    {n:'Negativ', px:(r,g,b)=>[255-r,255-g,255-b]},
+    {n:'Vignette', px:(r,g,b,x,y,w,h)=>{
+      const dx=(x/w-.5)*2, dy=(y/h-.5)*2, d=Math.min(1,(dx*dx+dy*dy)/2);
+      const k=1-.85*d*d; return [r*k,g*k,b*k];}},
+    {n:'Pixel', pre:(d)=>{
+      const w=d.width,h=d.height,s=Math.max(6,Math.round(w/90));
+      const full=document.createElement('canvas'); full.width=w; full.height=h;
+      full.getContext('2d').putImageData(d,0,0);
+      const small=document.createElement('canvas');
+      small.width=Math.ceil(w/s); small.height=Math.ceil(h/s);
+      small.getContext('2d').drawImage(full,0,0,small.width,small.height);
+      const out=document.createElement('canvas'); out.width=w; out.height=h;
+      const c=out.getContext('2d'); c.imageSmoothingEnabled=false;
+      c.drawImage(small,0,0,small.width,small.height,0,0,small.width*s,small.height*s);
+      return c.getImageData(0,0,w,h);
+    }}
+  ];
+
+  const $ = id => document.getElementById(id);
+  const drop=$('drop'), fileIn=$('file'), editor=$('editor'), view=$('view'),
+        strip=$('strip'), amount=$('amount'), amountOut=$('amountOut');
+  const vctx = view.getContext('2d');
+  let base=null, baseData=null, adjData=null, dirty=false, sd=null, thumbs=[], current=0, showOriginal=false, queued=false;
+
+  // Pixel-Berechnung: Ergebnis wird mit dem Original gemischt (Stärke 0–1)
+  function filtered(srcData, f, t){
+    const w=srcData.width,h=srcData.height;
+    const from = f.pre ? f.pre(srcData) : srcData;
+    const out = new ImageData(w,h);
+    const a=srcData.data, p=from.data, o=out.data;
+    for(let i=0,y=0;y<h;y++){
+      for(let x=0;x<w;x++,i+=4){
+        let r=p[i],g=p[i+1],b=p[i+2];
+        if(f.px){const v=f.px(r,g,b,x,y,w,h); r=v[0];g=v[1];b=v[2];}
+        const R=a[i],G=a[i+1],B=a[i+2];
+        o[i]=clamp(R+(r-R)*t); o[i+1]=clamp(G+(g-G)*t); o[i+2]=clamp(B+(b-B)*t); o[i+3]=a[i+3];
+      }
+    }
+    return out;
+  }
+
+  function render(){
+    queued=false;
+    if(!base) return;
+    if(showOriginal){ vctx.putImageData(baseData,0,0); return; }
+    if(dirty){ adjData=adjust(baseData); dirty=false; }
+    vctx.putImageData(filtered(adjData,FILTERS[current],amount.value/100),0,0);
+  }
+  function schedule(){ if(!queued){queued=true;requestAnimationFrame(render);} }
+
+  function buildStrip(){
+    strip.innerHTML=''; thumbs=[];
+    const tw=96, th=Math.round(tw*base.height/base.width);
+    const small=document.createElement('canvas'); small.width=tw; small.height=th;
+    small.getContext('2d').drawImage(base,0,0,tw,th);
+    sd=small.getContext('2d').getImageData(0,0,tw,th);
+    FILTERS.forEach((f,i)=>{
+      const btn=document.createElement('button');
+      btn.type='button'; btn.className='f'; btn.setAttribute('aria-pressed',i===current);
+      const c=document.createElement('canvas'); c.width=tw; c.height=th;
+      thumbs.push(c); c.getContext('2d').putImageData(filtered(adjust(sd),f,1),0,0);
+      btn.appendChild(c); btn.append(f.n);
+      btn.onclick=()=>{
+        current=i;
+        strip.querySelectorAll('.f').forEach((el,j)=>el.setAttribute('aria-pressed',j===i));
+        schedule();
+      };
+      strip.appendChild(btn);
+    });
+  }
+
+  function load(file){
+    if(!file || !file.type.startsWith('image/')) return;
+    const url=URL.createObjectURL(file), img=new Image();
+    img.onload=()=>{
+      const s=Math.min(1,MAX/Math.max(img.width,img.height));
+      base=document.createElement('canvas');
+      base.width=Math.round(img.width*s); base.height=Math.round(img.height*s);
+      base.getContext('2d').drawImage(img,0,0,base.width,base.height);
+      baseData=base.getContext('2d').getImageData(0,0,base.width,base.height);
+      view.width=base.width; view.height=base.height;
+      current=0; amount.value=100; amountOut.textContent='100 %'; resetAdj(false);
+      drop.hidden=true; editor.hidden=false;
+      buildStrip(); render();
+      URL.revokeObjectURL(url);
+    };
+    img.onerror=()=>{ alert('Dieses Bild konnte nicht geladen werden.'); URL.revokeObjectURL(url); };
+    img.src=url;
+  }
+
+  // Kamera-Einstellungen
+  const ADJ=[
+    {k:'bright',n:'Helligkeit'},{k:'contrast',n:'Kontrast'},{k:'sat',n:'Sättigung'},
+    {k:'warm',n:'Wärme'},{k:'shadow',n:'Schatten'},{k:'high',n:'Lichter'},
+    {k:'sharp',n:'Schärfe',min:0},{k:'grain',n:'Körnung',min:0}
+  ];
+  const adj={}; ADJ.forEach(a=>adj[a.k]=0);
+  const hasAdj=()=>ADJ.some(a=>adj[a.k]!==0);
+
+  function adjust(src){
+    if(!hasAdj()) return src;
+    const w=src.width,h=src.height,s=src.data,out=new ImageData(w,h),o=out.data;
+    const cf=adj.contrast>=0?1+adj.contrast/60:1+adj.contrast/100;
+    const bo=adj.bright*1.28, sf=1+adj.sat/100, wm=adj.warm*.4;
+    for(let i=0;i<s.length;i+=4){
+      let r=s[i],g=s[i+1],b=s[i+2];
+      const l=.299*r+.587*g+.114*b, l0=l/255;
+      const lift=bo+adj.shadow*.7*(1-l0)*(1-l0)+adj.high*.5*l0*l0;
+      r=l+(r-l)*sf+wm+lift; g=l+(g-l)*sf+lift; b=l+(b-l)*sf-wm+lift;
+      o[i]=(r-128)*cf+128; o[i+1]=(g-128)*cf+128; o[i+2]=(b-128)*cf+128; o[i+3]=s[i+3];
+    }
+    if(adj.sharp>0){
+      const k=adj.sharp/100*2.5, c=new Uint8ClampedArray(o), st=w*4;
+      for(let y=1;y<h-1;y++)for(let x=1;x<w-1;x++){
+        const i=(y*w+x)*4;
+        for(let ch=0;ch<3;ch++){
+          const j=i+ch;
+          const bl=(c[j-st-4]+c[j-st]+c[j-st+4]+c[j-4]+c[j]+c[j+4]+c[j+st-4]+c[j+st]+c[j+st+4])/9;
+          o[j]=c[j]+(c[j]-bl)*k;
+        }
+      }
+    }
+    if(adj.grain>0){
+      const gr=adj.grain*.9;
+      for(let i=0;i<o.length;i+=4){
+        let n=Math.sin(i*12.9898)*43758.5453; n=(n-Math.floor(n)-.5)*gr;
+        o[i]+=n; o[i+1]+=n; o[i+2]+=n;
+      }
+    }
+    return out;
+  }
+
+  function refreshThumbs(){
+    if(!sd) return;
+    const a=adjust(sd);
+    thumbs.forEach((c,i)=>c.getContext('2d').putImageData(filtered(a,FILTERS[i],1),0,0));
+  }
+
+  function resetAdj(refresh){
+    ADJ.forEach(a=>{adj[a.k]=0; a.inp.value=0; a.out.textContent='0';});
+    dirty=true; schedule();
+    if(refresh) refreshThumbs();
+  }
+
+  const grid=$('agrid');
+  ADJ.forEach(a=>{
+    const lab=document.createElement('label'); lab.className='adj';
+    lab.innerHTML='<span>'+a.n+'</span><input type="range" min="'+(a.min===undefined?-100:a.min)+'" max="100" value="0"><output>0</output>';
+    a.inp=lab.querySelector('input'); a.out=lab.querySelector('output');
+    a.inp.addEventListener('input',()=>{adj[a.k]=+a.inp.value; a.out.textContent=a.inp.value; dirty=true; schedule();});
+    a.inp.addEventListener('change',refreshThumbs);
+    grid.appendChild(lab);
+  });
+  $('adjReset').onclick=()=>resetAdj(true);
+
+  function setAdj(vals){
+    ADJ.forEach(a=>{const v=vals[a.k]||0; adj[a.k]=v; a.inp.value=v; a.out.textContent=v;});
+    dirty=true; schedule(); refreshThumbs();
+  }
+  function openPanel(){ $('panel').hidden=false; $('adjToggle').setAttribute('aria-expanded','true'); }
+
+  // Bild analysieren und passende Werte berechnen
+  function autoSettings(){
+    const d=baseData.data, hist=new Uint32Array(256);
+    let sl=0,sr=0,sb=0,ss=0,cnt=0,dark=0,bright=0;
+    for(let i=0;i<d.length;i+=16){
+      const r=d[i],g=d[i+1],b=d[i+2], l=Math.round(.299*r+.587*g+.114*b);
+      hist[l]++; sl+=l; sr+=r; sb+=b;
+      const mx=Math.max(r,g,b), mn=Math.min(r,g,b); ss+=mx?(mx-mn)/mx:0;
+      if(l<38) dark++; if(l>235) bright++; cnt++;
+    }
+    let acc=0, lo=0, hi=255;
+    for(let i=0;i<256;i++){ acc+=hist[i]; if(acc>=cnt*.01){lo=i;break;} }
+    acc=0;
+    for(let i=255;i>=0;i--){ acc+=hist[i]; if(acc>=cnt*.01){hi=i;break;} }
+    const c=(v,a,b)=>Math.round(Math.max(a,Math.min(b,v)));
+    const mean=sl/cnt, spread=Math.max(40,hi-lo), satAvg=ss/cnt||.01;
+    return {
+      bright:  c((118-mean)/1.28*.6,-30,35),
+      contrast:c((235/spread-1)*60,0,40),
+      sat:     c((.38/satAvg-1)*60,-10,35),
+      warm:    c(((sb-sr)/cnt/2*.3)/.4,-15,15),
+      shadow:  c((dark/cnt-.1)*150,0,40),
+      high:    -c((bright/cnt-.03)*300,0,40),
+      sharp:   25,
+      grain:   0
+    };
+  }
+  $('auto').onclick=()=>{ if(!base) return; setAdj(autoSettings()); openPanel(); };
+
+  const PRESETS=[
+    {n:'Lebendig',   v:{contrast:15,sat:30,sharp:20}},
+    {n:'Porträt',    v:{bright:8,contrast:-5,sat:5,warm:10,shadow:15,sharp:10}},
+    {n:'Dramatisch', v:{contrast:35,sat:-10,shadow:-15,high:-20,sharp:35}},
+    {n:'Retro',      v:{contrast:-10,sat:-15,warm:20,high:-10,grain:35}}
+  ];
+  PRESETS.forEach(pr=>{
+    const b=document.createElement('button'); b.type='button'; b.className='b'; b.textContent=pr.n;
+    b.onclick=()=>{ if(base) setAdj(pr.v); };
+    $('chips').appendChild(b);
+  });
+  $('adjToggle').onclick=e=>{
+    const p=$('panel'); p.hidden=!p.hidden;
+    e.currentTarget.setAttribute('aria-expanded',!p.hidden);
+  };
+
+  fileIn.addEventListener('change',e=>load(e.target.files[0]));
+  ['dragenter','dragover'].forEach(ev=>document.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over');}));
+  ['dragleave','drop'].forEach(ev=>document.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over');}));
+  document.addEventListener('drop',e=>load(e.dataTransfer.files[0]));
+
+  amount.addEventListener('input',()=>{amountOut.textContent=amount.value+' %';schedule();});
+
+  const cmp=$('compare');
+  const hold=v=>e=>{e.preventDefault();showOriginal=v;schedule();};
+  cmp.addEventListener('pointerdown',hold(true));
+  ['pointerup','pointerleave','pointercancel'].forEach(ev=>cmp.addEventListener(ev,hold(false)));
+
+  $('newPhoto').onclick=()=>{
+    editor.hidden=true; drop.hidden=false; fileIn.value=''; base=null;
+  };
+
+  $('save').onclick=()=>{
+    showOriginal=false; render();
+    view.toBlob(blob=>{
+      const a=document.createElement('a');
+      a.href=URL.createObjectURL(blob);
+      a.download='foto-'+FILTERS[current].n.toLowerCase().replace(/[^a-zäöüß]/g,'')+'.png';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+    },'image/png');
+  };
+})();
+</script>
+</body>
+</html>
