@@ -10,12 +10,27 @@ function Find-YtDlp {
   (Get-Command yt-dlp -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 }
 if (-not $YtDlp) { $YtDlp = Find-YtDlp }
+if (-not $YtDlp -and $NoBrowser) { return }
 if (-not $YtDlp) {
   Write-Host 'Es fehlt noch yt-dlp, das die Videos laedt. Windows installiert es samt FFmpeg und Deno ueber winget.'
   if ((Read-Host 'Jetzt installieren? (j/n)') -ne 'j') { return }
   winget install --id yt-dlp.yt-dlp --exact --source winget
   $YtDlp = Find-YtDlp
   if (-not $YtDlp) { Write-Host 'yt-dlp wurde nicht gefunden. Bitte dieses Fenster schliessen und den Helfer neu starten.'; return }
+}
+
+# Auf Wunsch startet der Helfer unsichtbar mit Windows (Verknuepfung im Autostart-Ordner)
+$link = Join-Path ([Environment]::GetFolderPath('Startup')) 'Schnittplatz YouTube-Helfer.lnk'
+if (-not $NoBrowser -and -not (Test-Path -LiteralPath $link)) {
+  Write-Host 'Der Helfer kann ab jetzt unsichtbar mit Windows starten. Dann brauchst du dieses Fenster nie wieder.'
+  Write-Host 'Rueckgaengig: Windows-Taste + R, shell:startup eingeben, Verknuepfung loeschen.'
+  if ((Read-Host 'Automatisch starten? (j/n)') -eq 'j') {
+    $s = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
+    $s.TargetPath = "$PSHOME\powershell.exe"; $s.WindowStyle = 7
+    $s.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -NoBrowser"
+    $s.Save()
+    Write-Host 'Eingerichtet.'
+  }
 }
 
 function Send-Bytes($res, [int]$code, [string]$type, [byte[]]$data) {
@@ -34,7 +49,7 @@ function Read-Shared([string]$path) {
 $jobs = @{}
 $listener = New-Object Net.HttpListener
 $listener.Prefixes.Add("http://localhost:$port/")
-try { $listener.Start() } catch { Write-Host "Der Helfer laeuft anscheinend schon (Port $port ist belegt)."; return }
+try { $listener.Start() } catch { Write-Host "Der Helfer laeuft anscheinend schon (Port $port ist belegt)."; if (-not $NoBrowser) { Start-Process "http://localhost:$port/" }; return }
 Write-Host 'YouTube-Helfer laeuft. Fenster offen lassen, solange du Videos einfuegst.'
 Write-Host "Schnittplatz: http://localhost:$port/"
 if (-not $NoBrowser) { Start-Process "http://localhost:$port/" }
@@ -71,7 +86,7 @@ try {
         if ($id -notmatch '\A[A-Za-z0-9_-]{11}\z' -or $h -notmatch '\A(1080|720|480)\z') { Send-Json $res 400 @{ error = 'Ungueltiger Link' }; continue }
         $job = [Guid]::NewGuid().ToString('N'); $dir = Join-Path $work $job
         New-Item -ItemType Directory -Force $dir | Out-Null
-        $arg = "--no-playlist --newline --color never --windows-filenames --match-filters !is_live -S vcodec:h264,res:$h,acodec:aac " +
+        $arg = "--no-playlist --newline --color never --windows-filenames -N 8 --match-filters !is_live -S vcodec:h264,res:$h,acodec:aac " +
           "--merge-output-format mp4 --remux-video mp4 --progress-template `"download:P %(progress._percent_str)s`" " +
           "-o `"$dir\%(title).100B.%(ext)s`" -- `"https://www.youtube.com/watch?v=$id`""
         $p = Start-Process -FilePath $YtDlp -ArgumentList $arg -PassThru -WindowStyle Hidden -RedirectStandardOutput "$dir\out.log" -RedirectStandardError "$dir\err.log"

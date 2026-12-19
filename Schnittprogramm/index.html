@@ -118,6 +118,8 @@ progress{width:100%;height:10px;accent-color:var(--ph)}
 <dialog id="dexp">
   <h2>Video exportieren</h2>
   <div id="eopt">
+    <label class="f">Art <select id="emode"><option value="exact">Genau (rechnet jedes Bild neu)</option><option value="fast">Blitz (kopiert das Original, in Sekunden)</option></select></label>
+    <p id="enote"></p>
     <label class="f">Auflösung <select id="eres"><option value="0">Wie Original</option><option value="2160">4K (2160p)</option><option value="1440">1440p</option><option value="1080">1080p</option><option value="720">720p (schneller, kleiner)</option><option value="480">480p</option></select></label>
     <label class="f">Bilder pro Sekunde <select id="efps"><option value="0">Wie Original</option><option>24</option><option>25</option><option>30</option><option>60</option></select></label>
     <label class="f">Qualität <select id="eq"><option value="0.16">Sehr hoch</option><option value="0.1" selected>Hoch</option><option value="0.05">Klein zum Verschicken</option></select></label>
@@ -139,6 +141,7 @@ progress{width:100%;height:10px;accent-color:var(--ph)}
   <h2>Von YouTube einfügen</h2>
   <label class="f">Link zum Video oder Short <input id="yurl" type="url" placeholder="https://www.youtube.com/watch?v=…"></label>
   <label class="f">Höchste Auflösung <select id="yres"><option>1080</option><option>720</option><option>480</option></select></label>
+  <p>Tipp: Kopiere einen Link und drücke im Editor einfach Strg+V.</p>
   <p>Nur für eigene oder freigegebene Videos, zum Beispiel mit Creative-Commons-Lizenz.</p>
   <progress id="yprog" max="100" value="0" hidden></progress>
   <p id="ystat" role="status"></p>
@@ -535,28 +538,74 @@ async function* mix(S){
   }
 }
 
+/* ---------- Blitz-Export: fertige Bilddaten kopieren statt neu kodieren ----------
+   Kopieren geht nur ab einem Schlüsselbild. Anfänge rutschen deshalb auf das nächstgelegene. */
+async function planBlitz(){
+  const S=JSON.parse(JSON.stringify(st)), no=why=>({why}), [W,H]=outSize(), runs=[]; let key=null, shift=0;
+  if(S.texts.length)return no('weil Text im Bild ist');
+  if(S.segs.some(s=>s.speed!=1))return no('weil ein Clip ein anderes Tempo hat');
+  if(S.segs.some(s=>s.rot||s.br!=100||s.co!=100||s.sa!=100||s.fi||s.fo))return no('weil ein Clip gedreht, gefärbt oder geblendet ist');
+  for(const s of S.segs){
+    const c=clips[s.c], {vt}=await meta(c); if(!vt)return no('weil ein Clip nicht lesbar ist');
+    if(c.w!=W||c.h!=H)return no('weil das Bildformat geändert wird');
+    c.cfg??=await vt.getDecoderConfig(); c.rotation??=await vt.getRotation(); c.codec??=await vt.getCodec();
+    const d=c.cfg?.description, raw=d?new Uint8Array(d.buffer||d,d.byteOffset||0,d.byteLength):[];
+    const k=[c.codec,c.cfg?.codec,c.cfg?.codedWidth,c.cfg?.codedHeight,c.rotation,...raw].join(); key??=k;
+    if(!c.cfg||k!=key||!['avc','hevc','vp9','av1'].includes(c.codec))return no('weil die Clips unterschiedlich kodiert sind');
+    const r=runs.at(-1); if(r&&r.b.c==s.c&&Math.abs(r.b.e-s.s)<1e-6)r.b=s; else runs.push({a:s,b:s}); // Teile ohne Lücke zusammenlassen
+  }
+  const M=await lib(), opt={verifyKeyPackets:true};
+  for(const r of runs){
+    const {a,b}=r, sink=r.sink=new M.EncodedPacketSink((await meta(clips[a.c])).vt), s0=a.s, e0=b.e;
+    let k=await sink.getKeyPacket(a.s+1e-4,opt)||await sink.getFirstKeyPacket(opt); if(!k)return no('weil Schlüsselbilder fehlen');
+    const nx=await sink.getNextKeyPacket(k,opt); if(nx&&nx.timestamp-a.s<a.s-k.timestamp&&nx.timestamp<a.e-.1)k=nx;
+    const last=await sink.getKeyPacket(b.e-1e-4,opt); if(!last||last.sequenceNumber<k.sequenceNumber)return no('weil ein Clip zu kurz ist');
+    const after=await sink.getNextKeyPacket(last,opt), list=[];
+    for await(const p of sink.packets(last,after||undefined,{metadataOnly:true}))list.push(p);
+    // Ende: längster Anfang der Gruppe, der für sich abspielbar ist und keine Lücke hat
+    const min=Array(list.length+1).fill(Infinity); for(let i=list.length-1;i>=0;i--)min[i]=Math.min(min[i+1],list[i].timestamp);
+    let max=list[0], n=0, end=null;
+    for(let i=0;i<list.length;i++){if(list[i].timestamp>max.timestamp)max=list[i];if(max.timestamp>=b.e-1e-4)break;if(min[i+1]>max.timestamp){n=i+1;end=max}}
+    if(!n)return no('weil dieses Video anders aufgebaut ist');
+    a.s=k.timestamp; b.e=end.timestamp+end.duration; if(b.e-b.s<.05||a.e-a.s<.05)return no('weil ein Clip zu kurz ist');
+    r.k=k; r.stop=list[n]?.sequenceNumber??after?.sequenceNumber; shift=Math.max(shift,Math.abs(a.s-s0),Math.abs(b.e-e0));
+  }
+  return{S,runs,shift,first:clips[S.segs[0].c]};
+}
+async function copyVideo(vs,plan,check,progress){
+  const T=total(plan.S); let t0=0, n=0, meta0={decoderConfig:plan.first.cfg};
+  for(const r of plan.runs){
+    for await(const p of r.sink.packets(r.k)){
+      if(p.sequenceNumber===r.stop)break; check(); if(p.timestamp<r.k.timestamp)continue;
+      const t=p.timestamp-r.k.timestamp+t0; await vs.add(p.clone({timestamp:t}),meta0); meta0=undefined; if(n++%30==0)progress(Math.min(1,t/T));
+    }
+    t0+=r.b.e-r.a.s;
+  }
+  vs.close();
+}
+
 /* ---------- Schneller Export: direkt dekodieren und kodieren, ohne Abspielen ---------- */
 const niceFps=f=>[24,25,30,50,60].find(x=>Math.abs(f-x)<=x*.04)||clamp(Math.round(f)||30,10,60); // schiefe Messwerte auf übliche Bildraten runden
-async function exportVideo({short,fps,bpp,writable,progress,cancelled,soft}){
+async function exportVideo({short,fps,bpp,writable,progress,cancelled,soft,plan}){
   if(!('VideoEncoder' in window)||!('VideoDecoder' in window))throw Error('Dieser Browser kann nicht schnell exportieren. Nimm ein aktuelles Chrome, Edge oder Safari.');
-  const M=await lib(), S=JSON.parse(JSON.stringify(st)), T=total(S), [W,H]=outSize(short);
+  const M=await lib(), S=plan?plan.S:JSON.parse(JSON.stringify(st)), T=total(S), [W,H]=outSize(short);
   let sound=false;
   for(const s of S.segs){
     const c=clips[s.c], m=await meta(c);
-    if(!m.vt||!await m.vt.canDecode())throw Error(`„${c.name}“ hat ein Videoformat, das dieser Browser nicht dekodieren kann.`);
+    if(!plan&&(!m.vt||!await m.vt.canDecode()))throw Error(`„${c.name}“ hat ein Videoformat, das dieser Browser nicht dekodieren kann.`);
     if(m.at&&!s.mute&&s.vol>0){sound=true;if(!await m.at.canDecode())throw Error(`Der Ton von „${c.name}“ lässt sich hier nicht dekodieren. Schalte ihn aus oder nimm einen anderen Browser.`)}
   }
   if(S.music){sound=true;const m=await meta(clips[S.music.c]);if(!m.at||!await m.at.canDecode())throw Error('Die Musikdatei lässt sich hier nicht dekodieren.')}
   fps||=niceFps((await meta(clips[S.segs[0].c])).fps);
   const quality=new M.Quality({bitrate:Math.round(clamp(W*H*fps*bpp,4e5,8e7))}), base={width:W,height:H,quality,frameRate:fps};
-  const codec=await M.getFirstEncodableVideoCodec(['avc','hevc','vp9','av1'],base);
+  const codec=plan?plan.first.codec:await M.getFirstEncodableVideoCodec(['avc','hevc','vp9','av1'],base);
   if(!codec)throw Error('Diese Auflösung kann dein Gerät nicht kodieren. Wähle eine kleinere.');
-  const hw=!soft&&await M.canEncodeVideo(codec,{...base,hardwareAcceleration:'prefer-hardware'});
+  const hw=!plan&&!soft&&await M.canEncodeVideo(codec,{...base,hardwareAcceleration:'prefer-hardware'});
   const cv=new OffscreenCanvas(W,H), g=cv.getContext('2d',{alpha:false});
   const target=writable?new M.StreamTarget(writable,{chunked:true}):new M.BufferTarget();
   const output=new M.Output({format:new M.Mp4OutputFormat({fastStart:writable?false:'in-memory'}),target});
-  const vs=new M.CanvasSource(cv,{codec,quality,keyFrameInterval:2,...(hw&&{hardwareAcceleration:'prefer-hardware'}),...(soft&&{hardwareAcceleration:'prefer-software'})});
-  output.addVideoTrack(vs,{frameRate:fps});
+  const vs=plan?new M.EncodedVideoPacketSource(codec):new M.CanvasSource(cv,{codec,quality,keyFrameInterval:2,...(hw&&{hardwareAcceleration:'prefer-hardware'}),...(soft&&{hardwareAcceleration:'prefer-software'})});
+  output.addVideoTrack(vs,plan?{rotation:plan.first.rotation}:{frameRate:fps});
   let as=null;
   if(sound){
     const ak=await M.getFirstEncodableAudioCodec(['aac','opus'],{numberOfChannels:2,sampleRate:SR});
@@ -566,6 +615,7 @@ async function exportVideo({short,fps,bpp,writable,progress,cancelled,soft}){
   let failed=false; const check=()=>{if(failed||cancelled())throw Error('ABBRUCH')};
   const frames=Math.max(1,Math.round(T*fps));
   const video=async()=>{
+    if(plan)return copyVideo(vs,plan,check,progress);
     let n=0;
     for(let i=0;i<S.segs.length;i++){
       const s=S.segs[i], a=cum(i,S), b=i==S.segs.length-1?Infinity:cum(i+1,S), {vt,first}=await meta(clips[s.c]), ts=[];
@@ -592,10 +642,15 @@ async function exportVideo({short,fps,bpp,writable,progress,cancelled,soft}){
 let result=null, cancel=false;
 const show=id=>['eopt','erun','edone'].forEach(x=>$('#'+x).hidden=x!=id);
 const short=()=>+$('#eres').value;
-function bytes(){const [w,h]=outSize(short()), f=+$('#efps').value||niceFps(clips[st.segs[0].c].fps);return clamp(w*h*f*+$('#eq').value,4e5,8e7)*total()/8+total()*24000}
+let plan=null; const fast=()=>$('#emode').value=='fast'&&!!plan?.S;
+function bytes(){if(fast())return plan.S.segs.reduce((a,s)=>a+clips[s.c].file.size/clips[s.c].dur*out(s),0)+total(plan.S)*24000;const [w,h]=outSize(short()), f=+$('#efps').value||niceFps(clips[st.segs[0].c].fps);return clamp(w*h*f*+$('#eq').value,4e5,8e7)*total()/8+total()*24000}
 function estimate(){
-  const [w,h]=outSize(short()), b=bytes();
-  $('#einfo').textContent=`${w} × ${h}, ${fmt(total())} lang, höchstens etwa ${b>1e9?(b/1e9).toFixed(1).replace('.',',')+' GB':Math.max(1,Math.round(b/1e6))+' MB'}`;
+  const f=fast(), [w,h]=outSize(f?0:short()), b=bytes(), sh=plan?.shift, dl=plan?.S?total(plan.S)-total():0;
+  for(const id of ['eres','efps','eq'])$('#'+id).disabled=f;
+  $('#emode').options[1].disabled=!plan?.S;
+  $('#enote').textContent=!plan?'Blitz wird geprüft …':plan.why?'Blitz geht hier nicht, '+plan.why+'.':sh<.1?'Blitz geht hier ohne sichtbaren Unterschied.':`Bei Blitz verschieben sich Schnitte um bis zu ${sh.toFixed(1).replace('.',',')} s, weil nur an bestimmten Bildern geschnitten werden kann. ${Math.abs(dl)<.1?"Die Länge bleibt gleich.":"Das Video wird "+Math.abs(dl).toFixed(1).replace(".",",")+" s "+(dl<0?"kürzer.":"länger.")}`;
+  if(!f&&!+$('#efps').value&&clips[st.segs[0].c].fps>45)$('#enote').textContent+=' Dein Video hat '+Math.round(clips[st.segs[0].c].fps)+' Bilder pro Sekunde: Mit 30 ist „Genau“ etwa doppelt so schnell.';
+  $('#einfo').textContent=`${w} × ${h}, ${fmt(total(f?plan.S:st))} lang, ${f?'':'höchstens '}etwa ${b>1e9?(b/1e9).toFixed(1).replace('.',',')+' GB':Math.max(1,Math.round(b/1e6))+' MB'}`;
 }
 function save(){const a=document.createElement('a');a.href=URL.createObjectURL(result);a.download=result.name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),60000)}
 async function runExport(){
@@ -605,12 +660,12 @@ async function runExport(){
   }
   stop(); exporting=true; cancel=false; show('erun'); $('#eprog').value=0; $('#estat').textContent='Wird vorbereitet …';
   let lock; try{lock=await navigator.wakeLock?.request('screen')}catch{}
-  const t0=performance.now(), T=total(), de=x=>x.toFixed(1).replace('.',',');
+  const use=fast()?plan:null, t0=performance.now(), T=total(use?.S||st), de=x=>x.toFixed(1).replace('.',',');
   try{
-    const o={short:short(),fps:+$('#efps').value,bpp:+$('#eq').value,writable,cancelled:()=>cancel,progress:p=>{
+    const o={plan:use,short:use?0:short(),fps:+$('#efps').value,bpp:+$('#eq').value,writable,cancelled:()=>cancel,progress:p=>{
       const el=(performance.now()-t0)/1000; $('#eprog').value=p; $('#estat').textContent=`${Math.round(p*100)} %${el>2?` · noch etwa ${fmt(el/p-el).replace(/\.\d$/,'')}`:''}`}};
     const r=await exportVideo(o).catch(e=>{ // Manche Grafiktreiber brechen ab, dann ohne sie versuchen
-      if(cancel||writable||!/Encod|Operation/.test(e.name))throw e; console.warn("Neuer Versuch ohne Grafikchip",e); return exportVideo({...o,soft:true});
+      if(use||cancel||writable||!/Encod|Operation/.test(e.name))throw e; console.warn("Neuer Versuch ohne Grafikchip",e); return exportVideo({...o,soft:true});
     });
     const el=(performance.now()-t0)/1000; show('edone');
     $('#edtext').textContent=`Fertig in ${de(el)} Sekunden (${de(T/el)}-fache Abspielgeschwindigkeit).`;
@@ -620,8 +675,12 @@ async function runExport(){
     show('eopt'); if(e.message=='ABBRUCH')estimate(); else{console.error(e);$('#einfo').innerHTML='<span class="err"></span>';$('#einfo span').textContent='Export fehlgeschlagen: '+e.message}
   }finally{exporting=false;lock?.release();dirty=true}
 }
-$('#exp').onclick=async()=>{stop();show('eopt');estimate();$('#dexp').showModal();const c=clips[st.segs[0].c];try{c.fps=(await meta(c)).fps;if(!exporting)estimate()}catch{}};
-for(const id of ['eres','efps','eq'])$('#'+id).onchange=estimate;
+$('#exp').onclick=async()=>{
+  stop(); show('eopt'); plan=null; $('#emode').value='exact'; estimate(); $('#dexp').showModal(); const c=clips[st.segs[0].c];
+  try{c.fps=(await meta(c)).fps;const p=await planBlitz();if(exporting)return;plan=p}catch(e){console.warn(e);if(exporting)return;plan={why:'weil die Datei nicht lesbar ist'}}
+  if(plan.S&&plan.shift<.1)$('#emode').value='fast'; estimate();
+};
+for(const id of ['emode','eres','efps','eq'])$('#'+id).onchange=estimate;
 $('#ego').onclick=runExport; $('#ecancel').onclick=()=>cancel=true; $('#esave').onclick=save;
 $('#eshare').onclick=()=>navigator.share({files:[result]}).catch(()=>{});
 $('#dexp').addEventListener('cancel',e=>{if(exporting){e.preventDefault();cancel=true}});
@@ -635,6 +694,12 @@ async function api(p,o={}){
 }
 function ytId(u){const m=u.trim().match(/^(?:https?:\/\/)?(?:www\.|m\.|music\.)?(?:youtu\.be\/|youtube(?:-nocookie)?\.com\/(?:shorts\/|embed\/|live\/|watch\?(?:[^#]*&)?v=))([\w-]{11})(?![\w-])/);return m&&m[1]}
 $('#yt').onclick=()=>{$('#yhelp').hidden=true;$('#ystat').textContent='';$('#dyt').showModal();$('#yurl').focus()};
+$('#yurl').onpaste=()=>setTimeout(()=>{if(ytId($('#yurl').value)&&!$('#ygo').disabled)$('#ygo').click()}); // Link einfügen startet sofort
+const grab=u=>{if(ytId(u)&&!exporting&&!$('#ygo').disabled){stop();if(!$('dialog[open]'))$('#yt').click();if($('#dyt').open){$('#yurl').value=u;$('#ygo').click()}return true}};
+addEventListener('paste',e=>{
+  if($('dialog[open]')||['TEXTAREA','INPUT'].includes(e.target.tagName)||exporting)return;
+  if(e.clipboardData.files.length)addFiles(e.clipboardData.files); else grab(e.clipboardData.getData('text'));
+});
 $('#yurl').onkeydown=e=>{if(e.key=='Enter'){e.preventDefault();$('#ygo').click()}};
 $('#ygo').onclick=async()=>{
   const id=ytId($('#yurl').value), note=(t,bad)=>{$('#ystat').textContent=t;$('#ystat').className=bad?'err':''};
@@ -661,7 +726,7 @@ $('#left').onclick=()=>move(-1); $('#right').onclick=()=>move(1);
 $('#zoom').oninput=e=>{const t=curOut(),o=t*pps-tl.scrollLeft;pps=+e.target.value;render();tl.scrollLeft=t*pps-o};
 document.addEventListener('click',e=>{if(e.target.tagName=='BUTTON'&&!e.target.closest('dialog'))e.target.blur()});
 addEventListener('dragover',e=>e.preventDefault());
-addEventListener('drop',e=>{e.preventDefault();if(!exporting)addFiles(e.dataTransfer.files)});
+addEventListener('drop',e=>{e.preventDefault();if(exporting)return;if(e.dataTransfer.files.length)addFiles(e.dataTransfer.files);else grab(e.dataTransfer.getData('text'))});
 addEventListener('beforeunload',e=>{if(hist.length||exporting)e.preventDefault()});
 addEventListener('keydown',e=>{
   if($('dialog[open]')||['SELECT','TEXTAREA'].includes(e.target.tagName)||e.target.tagName=='INPUT'&&e.target.type!='range'||!st.segs.length||exporting)return;
