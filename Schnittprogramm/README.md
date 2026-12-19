@@ -1,2 +1,18 @@
 # Schnittprogramm
 https://tym0o.github.io/Schnittprogramm/
+
+Videos direkt im Browser schneiden, am Laptop und am Handy. Die Videos bleiben auf dem Gerät.
+
+## Export
+Der Export dekodiert und kodiert die Bilder direkt (WebCodecs, über [Mediabunny](https://mediabunny.dev)), statt das Video abzuspielen. Er braucht ein aktuelles Chrome, Edge oder Safari.
+
+## YouTube-Import (Windows)
+1. `YouTube-Helfer starten.cmd` doppelt anklicken. Beim ersten Mal bietet er an, yt-dlp über winget zu installieren.
+2. Das Fenster offen lassen und in Schnittplatz auf „+ YouTube“ klicken.
+
+Nur für eigene oder freigegebene Videos. Am Handy geht der Import nicht direkt.
+
+Meldet YouTube plötzlich Fehler, hilft meist `winget upgrade yt-dlp.yt-dlp`.
+
+## Tasten
+Leertaste: Abspielen · S: Teilen · Entf: Löschen · D: Duplizieren · T: Text · M: Ton an/aus · ← →: Bild für Bild (Umschalt: 1 s) · Strg+Z / Strg+Y: Rückgängig / Wiederholen
