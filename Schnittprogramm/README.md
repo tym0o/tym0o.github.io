@@ -5,7 +5,7 @@ Videos direkt im Browser schneiden, am Laptop und am Handy. Die Videos bleiben a
 
 ## Export
 - **Genau** dekodiert und kodiert jedes Bild neu (WebCodecs, über [Mediabunny](https://mediabunny.dev)).
-- **Blitz** kopiert die fertigen Bilddaten und braucht meist nur Sekunden. Schnitte rutschen dabei auf das nächste Schlüsselbild. Geht nicht mit Text, Farben, Blenden, Drehen, anderem Tempo oder anderem Format.
+- **Blitz** kopiert die fertigen Bilddaten und braucht meist nur Sekunden. Schnitte rutschen dabei auf das nächste Schlüsselbild. Mit Text, Farben, Blenden, Drehen, anderem Tempo oder unterschiedlichen Videos rechnet Blitz stattdessen in höchstens 720p mit 30 Bildern pro Sekunde.
 
 Beides braucht ein aktuelles Chrome, Edge oder Safari.
 
