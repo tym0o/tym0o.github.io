@@ -3,6 +3,7 @@ Alle meine Websites in einem Repository: https://tym0o.github.io/
 
 - [Schnittprogramm](https://tym0o.github.io/Schnittprogramm/)
 - [Bildbearbeiter](https://tym0o.github.io/Bildbearbeiter/)
+- [Lernheft](https://tym0o.github.io/Lernheft/)
 
 ## Neue Website veröffentlichen
 1. Einen Ordner anlegen, darin die Seite als `index.html`.
